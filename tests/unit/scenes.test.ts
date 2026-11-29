@@ -247,6 +247,17 @@ describe("assertValidWidgets", () => {
     ).toThrow(/unbekannte Einstellung/);
   });
 
+  it("accepts the clock's photo setting, on other widgets it is foreign", () => {
+    expect(() =>
+      assertValidWidgets([
+        widget({ props: { wide: true, hints: false, photo: false } }),
+      ]),
+    ).not.toThrow();
+    expect(() =>
+      assertValidWidgets([widget({ type: "news", props: { photo: false } })]),
+    ).toThrow(/unbekannte Einstellung/);
+  });
+
   it("validates the fallback widget type", () => {
     expect(() =>
       assertValidWidgets([widget({ fallback: "toaster" })]),

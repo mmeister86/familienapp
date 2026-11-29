@@ -59,6 +59,14 @@ export function TileSettings({
                 label="Wetter-Tipps für den Schulweg"
               />
             </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm">Hintergrundbild</span>
+              <Switch
+                checked={props.photo !== false}
+                onCheckedChange={(checked) => setProps({ photo: checked })}
+                label="Wetterbild hinter Uhr und Wetter"
+              />
+            </div>
           </div>
         )}
         {widget.type === "briefing" && (
