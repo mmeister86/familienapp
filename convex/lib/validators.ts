@@ -155,6 +155,7 @@ export const scenesFeedSceneValidator = v.object({
 
 export const scenesFeedPreviewValidator = v.object({
   sceneId: v.string(),
+  name: v.optional(v.string()), // draft name, the feed lists published scenes only
   until: v.number(), // ms timestamp the preview is valid for
   widgets: v.array(sceneWidgetValidator),
 });

@@ -308,6 +308,7 @@ export default defineSchema({
   // At most one doc: the scene forced onto the wall until `until`.
   dashboardPreview: defineTable({
     sceneId: v.string(),
+    name: v.optional(v.string()),
     widgets: v.array(sceneWidgetValidator),
     until: v.number(),
     requestedBy: v.optional(v.id("users")),

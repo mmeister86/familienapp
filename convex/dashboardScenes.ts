@@ -625,6 +625,7 @@ export const sendPreview = mutation({
     const until = Date.now() + PREVIEW_DURATION_MS;
     await ctx.db.insert("dashboardPreview", {
       sceneId: scene.sceneId,
+      name: snapshot.name,
       widgets: snapshot.widgets,
       until,
       requestedBy: caller._id,
@@ -697,6 +698,7 @@ export const getScenesFeed = internalQuery({
         : {
             preview: {
               sceneId: preview.sceneId,
+              ...(preview.name === undefined ? {} : { name: preview.name }),
               until: preview.until,
               widgets: preview.widgets,
             },
