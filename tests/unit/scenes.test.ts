@@ -61,6 +61,7 @@ describe("widget catalog", () => {
       { type: "calendars", name: "Kalender", minW: 6, minH: 4 },
       { type: "dayband", name: "Tagesband", minW: 8, minH: 4 },
       { type: "week", name: "Woche", minW: 6, minH: 5 },
+      { type: "tasks", name: "Aufgaben", minW: 4, minH: 4 },
     ]);
   });
 

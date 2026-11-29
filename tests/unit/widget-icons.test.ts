@@ -7,6 +7,7 @@ describe("widgetIcon", () => {
   it("has dedicated icons for dayband and week", () => {
     expect(widgetIcon("dayband")).not.toBe(LayoutTemplate);
     expect(widgetIcon("week")).not.toBe(LayoutTemplate);
+    expect(widgetIcon("tasks")).not.toBe(LayoutTemplate);
   });
 
   it("gives every catalog type its own icon", () => {

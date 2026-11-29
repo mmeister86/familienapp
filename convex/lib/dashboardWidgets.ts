@@ -14,6 +14,7 @@ export const WIDGET_TYPES = [
   "calendars",
   "dayband",
   "week",
+  "tasks",
 ] as const;
 export type WidgetType = (typeof WIDGET_TYPES)[number];
 
@@ -35,6 +36,7 @@ export const WIDGET_CATALOG: readonly WidgetDef[] = [
   { type: "calendars", name: "Kalender", minW: 6, minH: 4 },
   { type: "dayband", name: "Tagesband", minW: 8, minH: 4 },
   { type: "week", name: "Woche", minW: 6, minH: 5 },
+  { type: "tasks", name: "Aufgaben", minW: 4, minH: 4 },
 ];
 
 export function widgetDef(type: string): WidgetDef | undefined {

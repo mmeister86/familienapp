@@ -3,6 +3,7 @@ import {
   Calendar,
   CalendarDays,
   ChartGantt,
+  ListChecks,
   Clock,
   GraduationCap,
   Image,
@@ -23,6 +24,7 @@ export const WIDGET_ICONS: Record<string, LucideIcon> = {
   calendars: Calendar,
   dayband: ChartGantt,
   week: CalendarDays,
+  tasks: ListChecks,
 }
 
 export function widgetIcon(type: string): LucideIcon {
