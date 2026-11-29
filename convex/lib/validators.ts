@@ -105,6 +105,7 @@ export const briefingValidator = v.object(briefingFields);
 export const widgetPropsValidator = v.object({
   wide: v.optional(v.boolean()), // clock: wide top card
   hints: v.optional(v.boolean()), // clock: weather tips for the school run
+  photo: v.optional(v.boolean()), // clock: weather picture behind the tile; unset = on
   kind: v.optional(v.union(v.literal("today"), v.literal("tomorrow"))), // briefing
   mode: v.optional(
     v.union(v.literal("full"), v.literal("plan"), v.literal("plan-meal")),

@@ -101,7 +101,7 @@ export function assertDayTypesCovered(
 }
 
 const ALLOWED_PROPS: Record<string, readonly string[]> = {
-  clock: ["wide", "hints"],
+  clock: ["wide", "hints", "photo"],
   briefing: ["kind"],
   school: ["mode", "mealDay"],
 };
