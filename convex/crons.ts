@@ -98,6 +98,13 @@ crons.interval(
   { minutes: 1 },
   internal.calendarSync.dispatch,
 );
+// Calendar import retention: keeps the latest attempts plus the live and
+// previous data generation per source and drains anything older.
+crons.interval(
+  "calendar import cleanup",
+  { minutes: 30 },
+  internal.calendarSync.cleanupAll,
+);
 // Parents' AI briefing: checks every hour, runs at AUTO_RUN_HOURS (Berlin,
 // DST-safe because the hour is evaluated in Europe/Berlin), prunes old rows.
 crons.hourly(

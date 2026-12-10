@@ -56,9 +56,15 @@ const MAX_SHORT_RETRIES = 3;
 // Bounds from the plan ("Grenzen und Defaults").
 const MAX_BATCH_EVENTS = 100;
 const MAX_EVENTS_PER_IMPORT = 2000;
-// Bounded cleanup: rows removed per call.
-const MAX_CLEANUP_IMPORTS = 20;
-const MAX_CLEANUP_EVENTS = 200;
+// Bounded cleanup: rows removed and generations probed per call. The probe
+// bound keeps one call within Convex's per-transaction read limits even
+// when a large backlog of retired attempts has piled up.
+const MAX_CLEANUP_IMPORTS = 200;
+const MAX_CLEANUP_EVENTS = 500;
+const MAX_CLEANUP_PROBES = 400;
+// A cleanup chain re-schedules itself while work remains, at most this many
+// rounds per cron tick (the next tick continues).
+const MAX_CLEANUP_ROUNDS = 50;
 // Import metadata retention: latest attempts per source.
 const RETAINED_ATTEMPTS = 20;
 
@@ -536,165 +542,212 @@ export const fail = internalMutation({
 // generation (including reused older data); deletes older/abandoned staging
 // in bounded batches. Never deletes single out-of-window events of a live
 // generation: event deletion always removes whole retired generations.
-export const cleanup = internalMutation({
-  args: { sourceId: v.id("calendarSources") },
-  returns: v.object({ deleted: v.number(), remaining: v.boolean() }),
-  handler: async (ctx, args) => {
-    const source = await ctx.db.get(args.sourceId);
-    if (source === null) {
-      return { deleted: 0, remaining: false };
-    }
-    const now = Date.now();
-    const imports = await ctx.db
-      .query("calendarImports")
-      .withIndex("by_source_sequence", (q) => q.eq("sourceId", source._id))
-      .collect();
+async function cleanupSource(
+  ctx: MutationCtx,
+  sourceId: Id<"calendarSources">,
+): Promise<{ deleted: number; remaining: boolean }> {
+  const source = await ctx.db.get(sourceId);
+  if (source === null) {
+    return { deleted: 0, remaining: false };
+  }
+  const now = Date.now();
+  const imports = await ctx.db
+    .query("calendarImports")
+    .withIndex("by_source_sequence", (q) => q.eq("sourceId", source._id))
+    .collect();
 
-    // Revoke crashed in-flight runs (expired lease without a commit) so a
-    // late return can no longer publish or fail and their staged rows
-    // become collectable below. Revoking the current pointer also makes
-    // the source due again instead of stalling until the next claim.
-    let currentRunId = source.runningImportId;
-    for (const record of imports) {
-      if (
-        (record.state === "running" || record.state === "staging") &&
-        (record.leaseExpiresAt ?? 0) <= now
-      ) {
-        await ctx.db.patch(record._id, { state: "superseded" });
-        record.state = "superseded";
-        if (record._id === currentRunId) {
-          currentRunId = undefined;
-        }
+  // Revoke crashed in-flight runs (expired lease without a commit) so a
+  // late return can no longer publish or fail and their staged rows
+  // become collectable below. Revoking the current pointer also makes
+  // the source due again instead of stalling until the next claim.
+  let currentRunId = source.runningImportId;
+  for (const record of imports) {
+    if (
+      (record.state === "running" || record.state === "staging") &&
+      (record.leaseExpiresAt ?? 0) <= now
+    ) {
+      await ctx.db.patch(record._id, { state: "superseded" });
+      record.state = "superseded";
+      if (record._id === currentRunId) {
+        currentRunId = undefined;
       }
     }
-    if (currentRunId === undefined && source.runningImportId !== undefined) {
-      await ctx.db.patch(source._id, {
-        runningImportId: undefined,
-        leaseExpiresAt: undefined,
-        nextAttemptAt: now,
-      });
-    }
+  }
+  if (currentRunId === undefined && source.runningImportId !== undefined) {
+    await ctx.db.patch(source._id, {
+      runningImportId: undefined,
+      leaseExpiresAt: undefined,
+      nextAttemptAt: now,
+    });
+  }
 
-    const bySequenceDesc = [...imports].sort(
-      (a, b) => b.sequence - a.sequence,
-    );
-    const retainImports = new Set<string>();
-    for (const record of bySequenceDesc.slice(0, RETAINED_ATTEMPTS)) {
-      retainImports.add(record._id);
-    }
-    if (source.publishedImportId !== undefined) {
-      retainImports.add(source.publishedImportId);
-    }
-    if (source.publishedDataImportId !== undefined) {
-      retainImports.add(source.publishedDataImportId);
-    }
+  const bySequenceDesc = [...imports].sort(
+    (a, b) => b.sequence - a.sequence,
+  );
+  const retainImports = new Set<string>();
+  for (const record of bySequenceDesc.slice(0, RETAINED_ATTEMPTS)) {
+    retainImports.add(record._id);
+  }
+  if (source.publishedImportId !== undefined) {
+    retainImports.add(source.publishedImportId);
+  }
+  if (source.publishedDataImportId !== undefined) {
+    retainImports.add(source.publishedDataImportId);
+  }
 
-    // Previous data generation: nearest older successful stand that still
-    // holds event rows. An unchanged publication holds no rows itself, so
-    // the walk skips it and retains the reused older data it points at.
-    const retainEvents = new Set<string>();
-    if (source.publishedDataImportId !== undefined) {
-      retainEvents.add(source.publishedDataImportId);
-    }
-    const publishedSequence =
-      source.publishedImportId === undefined
-        ? undefined
-        : bySequenceDesc.find(
-            (record) => record._id === source.publishedImportId,
-          )?.sequence;
-    if (publishedSequence !== undefined) {
-      const predecessors = bySequenceDesc
-        .filter(
-          (record) =>
-            record.sequence < publishedSequence &&
-            (record.state === "ready" || record.state === "superseded"),
-        )
-        .slice(0, 30);
-      for (const record of predecessors) {
-        const probe = await ctx.db
-          .query("calendarEvents")
-          .withIndex("by_source_import_key", (q) =>
-            q.eq("sourceId", source._id).eq("importId", record._id),
-          )
-          .take(1);
-        if (probe.length > 0) {
-          retainEvents.add(record._id);
-          retainImports.add(record._id);
-          break;
-        }
-      }
-    }
-
-    let deleted = 0;
-    let eventBudget = MAX_CLEANUP_EVENTS;
-
-    // Phase 1: whole retired generations of events. The active data
-    // generation, the previous one and the current in-flight run are
-    // never touched.
-    const eventVictims = bySequenceDesc
+  // Previous data generation: nearest older successful stand that still
+  // holds event rows. An unchanged publication holds no rows itself, so
+  // the walk skips it and retains the reused older data it points at.
+  const retainEvents = new Set<string>();
+  if (source.publishedDataImportId !== undefined) {
+    retainEvents.add(source.publishedDataImportId);
+  }
+  const publishedSequence =
+    source.publishedImportId === undefined
+      ? undefined
+      : bySequenceDesc.find(
+          (record) => record._id === source.publishedImportId,
+        )?.sequence;
+  if (publishedSequence !== undefined) {
+    const predecessors = bySequenceDesc
       .filter(
         (record) =>
-          !retainEvents.has(record._id) && record._id !== currentRunId,
+          record.sequence < publishedSequence &&
+          (record.state === "ready" || record.state === "superseded"),
       )
-      .sort((a, b) => a.sequence - b.sequence);
-    let eventsCapped = false;
-    for (const record of eventVictims) {
-      if (eventBudget <= 0) {
-        eventsCapped = true;
-        break;
-      }
-      const allowance = eventBudget;
-      const rows = await ctx.db
-        .query("calendarEvents")
-        .withIndex("by_source_import_key", (q) =>
-          q.eq("sourceId", source._id).eq("importId", record._id),
-        )
-        .take(allowance);
-      for (const row of rows) {
-        await ctx.db.delete(row._id);
-        deleted += 1;
-      }
-      eventBudget -= rows.length;
-      if (rows.length === allowance) {
-        eventsCapped = true;
-      }
-    }
-
-    // Phase 2: retired import rows, oldest first, only once their events
-    // are gone; bounded per call.
-    let importBudget = MAX_CLEANUP_IMPORTS;
-    const rowVictims = bySequenceDesc
-      .filter((record) => !retainImports.has(record._id))
-      .sort((a, b) => a.sequence - b.sequence);
-    let pendingRows = 0;
-    for (const record of rowVictims) {
-      if (importBudget <= 0) {
-        pendingRows += 1;
-        continue;
-      }
-      const leftover = await ctx.db
+      .slice(0, 30);
+    for (const record of predecessors) {
+      const probe = await ctx.db
         .query("calendarEvents")
         .withIndex("by_source_import_key", (q) =>
           q.eq("sourceId", source._id).eq("importId", record._id),
         )
         .take(1);
-      if (leftover.length > 0) {
-        // Events did not fit into this call's budget: keep the row so the
-        // next call finds them again.
-        pendingRows += 1;
-        continue;
+      if (probe.length > 0) {
+        retainEvents.add(record._id);
+        retainImports.add(record._id);
+        break;
       }
-      await ctx.db.delete(record._id);
-      deleted += 1;
-      importBudget -= 1;
     }
+  }
 
-    // Remaining work: rows still outside retention, or the event budget ran
-    // out. Report conservatively: capped budgets may leave deletable events
-    // even when no pending row was observed this call.
-    let remaining = pendingRows > 0;
-    remaining ||= eventsCapped;
-    return { deleted, remaining };
+  let deleted = 0;
+  let eventBudget = MAX_CLEANUP_EVENTS;
+  let probes = 0;
+  // Generations verified empty in this call; only those lose their row.
+  const emptied = new Set<string>();
+
+  // Phase 1: whole retired generations of events, oldest first. The
+  // active data generation, the previous one and the current in-flight
+  // run are never touched. Every generation costs one probe, so a
+  // backlog of thousands of rowless attempts is worked off in bounded
+  // steps instead of probing all of them in one transaction.
+  const eventVictims = bySequenceDesc
+    .filter(
+      (record) =>
+        !retainEvents.has(record._id) && record._id !== currentRunId,
+    )
+    .sort((a, b) => a.sequence - b.sequence);
+  let eventsCapped = false;
+  for (const record of eventVictims) {
+    if (eventBudget <= 0 || probes >= MAX_CLEANUP_PROBES) {
+      eventsCapped = true;
+      break;
+    }
+    probes += 1;
+    const allowance = eventBudget;
+    const rows = await ctx.db
+      .query("calendarEvents")
+      .withIndex("by_source_import_key", (q) =>
+        q.eq("sourceId", source._id).eq("importId", record._id),
+      )
+      .take(allowance);
+    for (const row of rows) {
+      await ctx.db.delete(row._id);
+      deleted += 1;
+    }
+    eventBudget -= rows.length;
+    if (rows.length === allowance) {
+      // May hold more rows than the budget allowed: verify next call.
+      eventsCapped = true;
+    } else {
+      emptied.add(record._id);
+    }
+  }
+
+  // Phase 2: retired import rows, oldest first, only once phase 1 has
+  // verified their events are gone; bounded per call.
+  let importBudget = MAX_CLEANUP_IMPORTS;
+  const rowVictims = bySequenceDesc
+    .filter(
+      (record) =>
+        !retainImports.has(record._id) && record._id !== currentRunId,
+    )
+    .sort((a, b) => a.sequence - b.sequence);
+  let pendingRows = 0;
+  for (const record of rowVictims) {
+    if (importBudget <= 0 || !emptied.has(record._id)) {
+      // Over budget, or events not (yet) verified gone: the next call
+      // finds the row again.
+      pendingRows += 1;
+      continue;
+    }
+    await ctx.db.delete(record._id);
+    deleted += 1;
+    importBudget -= 1;
+  }
+
+  // Remaining work: rows still outside retention, or the event budget ran
+  // out. Report conservatively: capped budgets may leave deletable events
+  // even when no pending row was observed this call.
+  let remaining = pendingRows > 0;
+  remaining ||= eventsCapped;
+  return { deleted, remaining };
+}
+
+const cleanupResultValidator = v.object({
+  deleted: v.number(),
+  remaining: v.boolean(),
+});
+
+export const cleanup = internalMutation({
+  args: { sourceId: v.id("calendarSources") },
+  returns: cleanupResultValidator,
+  handler: async (ctx, args) => await cleanupSource(ctx, args.sourceId),
+});
+
+// One cleanup step for a source that re-schedules itself while work
+// remains, so a large backlog drains in many small transactions.
+export const cleanupChain = internalMutation({
+  args: { sourceId: v.id("calendarSources"), round: v.number() },
+  returns: cleanupResultValidator,
+  handler: async (ctx, args) => {
+    const result = await cleanupSource(ctx, args.sourceId);
+    if (result.remaining && args.round + 1 < MAX_CLEANUP_ROUNDS) {
+      await ctx.scheduler.runAfter(0, internal.calendarSync.cleanupChain, {
+        sourceId: args.sourceId,
+        round: args.round + 1,
+      });
+    }
+    return result;
+  },
+});
+
+// Cron entry: starts one cleanup chain per calendar source. Without it
+// every import attempt stays stored forever and the feed reads, which
+// load a source's attempts, eventually exceed Convex's limits.
+export const cleanupAll = internalMutation({
+  args: {},
+  returns: v.number(),
+  handler: async (ctx) => {
+    const sources = await ctx.db.query("calendarSources").collect();
+    for (const source of sources) {
+      await ctx.scheduler.runAfter(0, internal.calendarSync.cleanupChain, {
+        sourceId: source._id,
+        round: 0,
+      });
+    }
+    return sources.length;
   },
 });
 
