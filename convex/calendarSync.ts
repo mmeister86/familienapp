@@ -59,12 +59,12 @@ const MAX_EVENTS_PER_IMPORT = 2000;
 // Bounded cleanup: rows removed and generations probed per call. The probe
 // bound keeps one call within Convex's per-transaction read limits even
 // when a large backlog of retired attempts has piled up.
-const MAX_CLEANUP_IMPORTS = 200;
-const MAX_CLEANUP_EVENTS = 500;
-const MAX_CLEANUP_PROBES = 400;
+const MAX_CLEANUP_IMPORTS = 100;
+const MAX_CLEANUP_EVENTS = 200;
+const MAX_CLEANUP_PROBES = 50;
 // A cleanup chain re-schedules itself while work remains, at most this many
 // rounds per cron tick (the next tick continues).
-const MAX_CLEANUP_ROUNDS = 50;
+const MAX_CLEANUP_ROUNDS = 200;
 // Import metadata retention: latest attempts per source.
 const RETAINED_ATTEMPTS = 20;
 
@@ -650,6 +650,13 @@ async function cleanupSource(
     .sort((a, b) => a.sequence - b.sequence);
   let eventsCapped = false;
   for (const record of eventVictims) {
+    if (record.batchTotal === 0) {
+      // stage() raises batchTotal in the same transaction that inserts
+      // rows, so a run that never accepted a batch holds no events (the
+      // common unchanged publication): no probe needed.
+      emptied.add(record._id);
+      continue;
+    }
     if (eventBudget <= 0 || probes >= MAX_CLEANUP_PROBES) {
       eventsCapped = true;
       break;

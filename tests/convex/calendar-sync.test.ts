@@ -850,8 +850,9 @@ describe("calendarSync cleanup scheduling", () => {
           fromDate: "2026-10-01",
           toDate: "2026-11-12",
           startedAt: sequence,
-          batchCount: 0,
-          batchTotal: 0,
+          // Like stage(): only runs that accepted a batch hold event rows.
+          batchCount: sequence % withEventsEvery === 0 ? 1 : 0,
+          batchTotal: sequence % withEventsEvery === 0 ? 1 : 0,
         });
         if (sequence % withEventsEvery === 0) {
           for (let i = 0; i < 3; i += 1) {
