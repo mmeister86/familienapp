@@ -5,7 +5,7 @@
 // expired or superseded runs fail closed without touching the last-good
 // stand. Feed visibility comes only from the published data pointer.
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, internal } from "../../convex/_generated/api.js";
 import type { Id } from "../../convex/_generated/dataModel.js";
 import { contentFingerprint } from "../../convex/lib/calendarFingerprint.js";
@@ -821,5 +821,133 @@ describe("calendarSync.publish", () => {
     expect(source.publishedDataImportId).toBe(first.runId);
     const record = await readImport(t, second.runId);
     expect(record.state).not.toBe("ready");
+  });
+});
+
+// Production regression (2026-12): cleanup existed but nothing ran it, so
+// every 15-minute attempt left an import row behind (~5400 per source after
+// two months). The feed query reads all of them and timed out, freezing the
+// wall on its last cached stand. Cleanup must be scheduled and must drain a
+// large backlog in bounded steps.
+describe("calendarSync cleanup scheduling", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function seedBacklog(
+    t: CalendarTest,
+    sourceId: Id<"calendarSources">,
+    count: number,
+    withEventsEvery: number,
+  ): Promise<void> {
+    await t.run(async (ctx) => {
+      for (let sequence = 1; sequence <= count; sequence += 1) {
+        const importId = await ctx.db.insert("calendarImports", {
+          sourceId,
+          sequence,
+          configGeneration: 0,
+          state: "superseded",
+          fromDate: "2026-10-01",
+          toDate: "2026-11-12",
+          startedAt: sequence,
+          // Like stage(): only runs that accepted a batch hold event rows.
+          batchCount: sequence % withEventsEvery === 0 ? 1 : 0,
+          batchTotal: sequence % withEventsEvery === 0 ? 1 : 0,
+        });
+        if (sequence % withEventsEvery === 0) {
+          for (let i = 0; i < 3; i += 1) {
+            await ctx.db.insert("calendarEvents", {
+              sourceId,
+              importId,
+              key: `old-${sequence}-${i}`,
+              uid: `old-${sequence}-${i}`,
+              identityQuality: "provider",
+              title: "old",
+              startMs: 0,
+              endMs: 1,
+              allDay: false,
+              timezone: "Europe/Berlin",
+            });
+          }
+        }
+      }
+    });
+  }
+
+  async function publishOne(t: CalendarTest, sourceId: Id<"calendarSources">) {
+    const claimed = await claimOrThrow(t, sourceId);
+    const events = [
+      eventAt("live@test", dayOffsetMs(claimed.window, 1), dayOffsetMs(claimed.window, 1) + 3600000),
+    ];
+    await t.mutation(internal.calendarSync.stage, {
+      runId: claimed.runId,
+      configGeneration: claimed.configGeneration,
+      batchIndex: 0,
+      events,
+    });
+    await t.mutation(internal.calendarSync.publish, {
+      runId: claimed.runId,
+      configGeneration: claimed.configGeneration,
+      batchCount: 1,
+      eventCount: events.length,
+      contentFingerprint: contentFingerprint(windowOf(claimed), events),
+    });
+    return claimed.runId;
+  }
+
+  async function countRows(t: CalendarTest, sourceId: Id<"calendarSources">) {
+    return await t.run(async (ctx) => {
+      const imports = await ctx.db
+        .query("calendarImports")
+        .withIndex("by_source_sequence", (q) => q.eq("sourceId", sourceId))
+        .collect();
+      const events = await ctx.db.query("calendarEvents").collect();
+      return {
+        imports: imports.length,
+        events: events.filter((row) => row.sourceId === sourceId).length,
+      };
+    });
+  }
+
+  it("oneCleanupCallMakesRealProgressOnLargeBacklog", async () => {
+    const t = setupCalendarTest();
+    const parent = await createParentSession(t);
+    const sourceId = await createEnabledSource(t, parent.token);
+    await seedBacklog(t, sourceId, 600, 50);
+    await publishOne(t, sourceId);
+
+    const cleaned = await t.mutation(internal.calendarSync.cleanup, {
+      sourceId,
+    });
+    // 20 rows per call would need ~30 calls per source just for this
+    // backlog; a real one (5400 rows) must drain within minutes.
+    expect(cleaned.deleted).toBeGreaterThanOrEqual(100);
+    expect(cleaned.remaining).toBe(true);
+  });
+
+  it("scheduledCleanupDrainsBacklogAndKeepsLiveStand", async () => {
+    const t = setupCalendarTest();
+    const parent = await createParentSession(t);
+    const sourceId = await createEnabledSource(t, parent.token);
+    await seedBacklog(t, sourceId, 600, 50);
+    const liveRunId = await publishOne(t, sourceId);
+
+    vi.useFakeTimers();
+    await t.mutation(internal.calendarSync.cleanupAll, {});
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+
+    const counts = await countRows(t, sourceId);
+    // Retention: latest 20 attempts (+ published ones); events survive only
+    // for the live stand (1) and the previous data generation (seq 600, 3).
+    expect(counts.imports).toBeLessThanOrEqual(22);
+    expect(counts.events).toBe(4);
+    const source = await getSource(t, parent.token, sourceId);
+    expect(source.publishedDataImportId).toBe(liveRunId);
+    const visible = await t.query(internal.calendarSync.activeEvents, {
+      sourceId,
+      fromMs: 0,
+      toMs: Number.MAX_SAFE_INTEGER,
+    });
+    expect(visible.map((entry) => entry.uid)).toEqual(["live@test"]);
   });
 });
